@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Rand/0 East Money Stock Display</title>
+<style>
+body {
+  font-family: "Microsoft YaHei", Arial, sans-serif;
+  max-width: 520px;
+  margin: 25px auto;
+}
+input, button, select {
+  font-size: 16px;
+  padding: 6px;
+  margin: 5px;
+}
+#preview {
+  width: 200px;
+  height: 200px;
+  border: 1px solid #999;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  text-align: center;
+  background-size: cover;
+  background-position: center;
+}
+</style>
+</head>
+
+<body>
+
+<h2>Rand/0 Stock Display</h2>
+
+Rand/0 IP:
+<input id="ip" placeholder="192.168.1.xxx"><br>
+
+<h3>Stock 1</h3>
+Stock code:
+<input id="ticker1" value="300059.SZ"><br>
+Custom name (optional):
+<input id="customName1" value=""><br>
+
+<h3>Stock 2</h3>
+Stock code:
+<input id="ticker2" value="600519.SS"><br>
+Custom name (optional):
+<input id="customName2" value=""><br>
+
+Background Image (optional, auto 200x200):
+<input type="file" id="bgImageInput" accept="image/*"><br>
+
+Refresh:
+<select id="refresh">
+<option value="60000">1 minute</option>
+<option value="30000">30 seconds</option>
+</select><br>
+
+<button onclick="connectRand()">Connect Rand/0</button>
+
+<p id="status">Not connected</p>
+<p id="activeStock" style="color: blue; font-weight: bold;">Active: Stock 1 (Press device buttons to switch)</p>
+
+<div id="preview">
+<b id="name">东方财富</b>
+<b id="price">-- 元</b>
+<b id="change">--</b>
+<b id="update">Update: --:--</b>
+</div>
+
+<script>
+let socket;
+let timer;
+let timeout;
+let currentStockIndex = 1;
+let bgImg = new Image();
+let lastRequestTime = 0; // Track time to enforce 1s delay between requests
+
+document.getElementById("bgImageInput").addEventListener("change", function(e) {
+    let file = e.target.files[0];
+    if (file) {
+        let reader = new FileReader();
+        reader.onload = function(event) {
+            bgImg.src = event.target.result;
+            bgImg.onload = function() {
+                document.getElementById("preview").style.backgroundImage = "url(" + bgImg.src + ")";
+                update();
+            }
+        };
+        reader.readAsDataURL(file);
+    }
+});
+
+function marketCode(code){
+    code = code.toUpperCase().replace(".SZ","").replace(".SS","");
+    if(code.startsWith("6")) return "1."+code;
+    return "0."+code;
+}
+
+function startTimer() {
+    clearTimeout(timeout);
+    clearInterval(timer);
+    
+    let interval = Number(document.getElementById("refresh").value);
+    let now = new Date();
+    let seconds = now.getSeconds();
+    let ms = now.getMilliseconds();
+    
+    let msUntilNext;
+    if (interval === 60000) {
+        msUntilNext = 60000 - (seconds * 1000 + ms);
+    } else if (interval === 30000) {
+        let nextBoundary = seconds < 30 ? 30 : 60;
+        msUntilNext = (nextBoundary - seconds) * 1000 - ms;
+    } else {
+        msUntilNext = interval;
+    }
+
+    timeout = setTimeout(function() {
+        update();
+        timer = setInterval(update, interval);
+    }, msUntilNext);
+}
+
+document.getElementById("refresh").addEventListener("change", startTimer);
+
+// Mandatory retry logic with exponential backoff and 1s delay enforcement
+async function fetchWithRetry(url, maxRetries = 3) {
+    for (let i = 0; i < maxRetries; i++) {
+        try {
+            let now = Date.now();
+            let timeSinceLast = now - lastRequestTime;
+            let delay = 0;
+            
+            if (i === 0) {
+                // Enforce at least 1 second delay between any new requests
+                delay = Math.max(0, 1000 - timeSinceLast);
+            } else {
+                // Exponential backoff for retries: 1s, 2s, 4s
+                delay = Math.pow(2, i) * 1000;
+            }
+            
+            if (delay > 0) {
+                await new Promise(resolve => setTimeout(resolve, delay));
+            }
+            
+            lastRequestTime = Date.now();
+            
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), 10000); // 10s timeout
+            
+            let response = await fetch(url, { 
+                signal: controller.signal,
+                headers: { 
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36' 
+                }
+            });
+            clearTimeout(timeoutId);
+            
+            if (!response.ok) {
+                throw new Error(`HTTP error! status: ${response.status}`);
+            }
+            
+            let j = await response.json();
+            if (!j || !j.data) {
+                throw new Error("Empty response from API");
+            }
+            
+            return j;
+        } catch (error) {
+            console.warn(`Request failed (attempt ${i + 1}/${maxRetries}):`, error.message);
+            if (i === maxRetries - 1) {
+                throw error; // Throw on final failure
+            }
+        }
+    }
+}
+
+async function getQuote(){
+    let ticker = currentStockIndex === 1 ? 
+        document.getElementById("ticker1").value.trim() : 
+        document.getElementById("ticker2").value.trim();
+        
+    let customName = currentStockIndex === 1 ?
+        document.getElementById("customName1").value.trim() :
+        document.getElementById("customName2").value.trim();
+
+    if (!ticker) {
+        throw new Error("Stock code is empty");
+    }
+
+    let secid = marketCode(ticker);
+    let url = "https://push2.eastmoney.com/api/qt/stock/get?secid=" + secid + "&fields=f43,f58,f169,f170,f86";
+
+    // Use the protected fetch function
+    let j = await fetchWithRetry(url);
+    let d = j.data;
+
+    return {
+        name: customName || d.f58,
+        price: (d.f43/100).toFixed(2),
+        pct: Number(d.f170/100).toFixed(2),
+        change: Number(d.f169/100).toFixed(2)
+    };
+}
+
+async function update(){
+    try{
+        document.getElementById("status").innerText = "Fetching data...";
+        let q = await getQuote();
+
+        document.getElementById("name").innerText = q.name + (currentStockIndex === 1 ? " [1]" : " [2]");
+        document.getElementById("price").innerText = q.price + " 元";
+        document.getElementById("change").innerText = (q.pct >= 0 ? "▲" : "▼") + Math.abs(q.pct) + "%";
+        
+        let t = new Date().toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"});
+        document.getElementById("update").innerText = "Update: " + t;
+
+        let c = drawImage(q);
+
+        if(socket && socket.readyState === 1){
+            socket.send(toGray4(c));
+        }
+
+        document.getElementById("status").innerText = "Data updated successfully.";
+        document.getElementById("activeStock").innerText = "Active: Stock " + currentStockIndex + " (Press device buttons to switch)";
+
+    } catch(e){
+        document.getElementById("status").innerText = "Stock update failed: " + e.message + " (Will retry next cycle)";
+        console.error(e);
+    }
+}
+
+function drawImage(data){
+    let canvas = document.createElement("canvas");
+    canvas.width = 200;
+    canvas.height = 200;
+    let c = canvas.getContext("2d");
+
+    c.fillStyle = "white";
+    c.fillRect(0, 0, 200, 200);
+
+    if(bgImg && bgImg.complete && bgImg.naturalWidth !== 0){
+        c.drawImage(bgImg, 0, 0, 200, 200);
+    }
+
+    function drawStrokeText(text, x, y, font, lineWidth) {
+        c.font = font;
+        c.textAlign = "center";
+        c.lineWidth = lineWidth;
+        c.strokeStyle = "white";
+        c.fillStyle = "black";
+        c.strokeText(text, x, y);
+        c.fillText(text, x, y);
+    }
+
+    drawStrokeText(data.name, 100, 50, "bold 24px Microsoft YaHei", 2);
+    drawStrokeText(data.price + " 元", 100, 100, "bold 26px Microsoft YaHei", 2);
+    
+    let arrow = data.pct >= 0 ? "▲" : "▼";
+    let pctText = arrow + Math.abs(data.pct) + "%";
+    
+    c.save();
+    c.font = "bold 22px Arial";
+    let textWidth = c.measureText(pctText).width;
+    let boxWidth = textWidth + 24;
+    let boxHeight = 32;
+    let boxX = 100 - boxWidth / 2;
+    let boxY = 118;
+    let radius = 8;
+
+    c.fillStyle = "white";
+    c.strokeStyle = "black";
+    c.lineWidth = 2;
+
+    c.beginPath();
+    if (typeof c.roundRect === 'function') {
+        c.roundRect(boxX, boxY, boxWidth, boxHeight, radius);
+    } else {
+        c.moveTo(boxX + radius, boxY);
+        c.arcTo(boxX + boxWidth, boxY, boxX + boxWidth, boxY + boxHeight, radius);
+        c.arcTo(boxX + boxWidth, boxY + boxHeight, boxX, boxY + boxHeight, radius);
+        c.arcTo(boxX, boxY + boxHeight, boxX, boxY, radius);
+        c.arcTo(boxX, boxY, boxX + boxWidth, boxY, radius);
+        c.closePath();
+    }
+    c.fill();
+    c.stroke();
+    c.restore();
+
+    c.font = "bold 22px Arial";
+    c.textAlign = "center";
+    c.fillStyle = "black";
+    c.fillText(pctText, 100, 140);
+    
+    let t = new Date().toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"});
+    drawStrokeText("Update: " + t, 100, 175, "bold 16px Arial", 2);
+
+    return canvas;
+}
+
+function toGray4(canvas){
+    let data = canvas.getContext("2d").getImageData(0, 0, 200, 200).data;
+    let frame = new Uint8Array(10000);
+
+    for(let p = 0; p < 40000; p++){
+        let i = p * 4;
+        let gray = (data[i] + data[i+1] + data[i+2]) / 3;
+
+        let val = 0;
+        if (gray < 64) val = 3;
+        else if (gray < 128) val = 2;
+        else if (gray < 192) val = 1;
+        else val = 0;
+
+        let byteIndex = Math.floor(p / 4);
+        let pixelInByte = p % 4;
+        let shift = (3 - pixelInByte) * 2;
+
+        frame[byteIndex] |= (val << shift);
+    }
+    return frame;
+}
+
+function connectRand(){
+    let ip = document.getElementById("ip").value.trim();
+    if (!ip) {
+        alert("Please enter Rand/0 IP");
+        return;
+    }
+
+    startTimer();
+
+    socket = new WebSocket("ws://" + ip + "/display/gray4");
+
+    socket.onopen = () => {
+        document.getElementById("status").innerText = "Rand/0 connected.";
+        update();
+    };
+
+    socket.onmessage = (event) => {
+        try {
+            let msg = JSON.parse(event.data);
+            if (msg.type === "key" && msg.action === "short") {
+                if (msg.key === "up") {
+                    currentStockIndex = 1;
+                    update();
+                } else if (msg.key === "down") {
+                    currentStockIndex = 2;
+                    update();
+                }
+            }
+        } catch (e) {
+            // Ignore invalid JSON messages
+        }
+    };
+
+    socket.onerror = () => {
+        document.getElementById("status").innerText = "Rand/0 connection failed";
+    };
+    
+    socket.onclose = () => {
+        document.getElementById("status").innerText = "Rand/0 disconnected (Exited Display Mode)";
+    };
+}
+
+window.onload = function() {
+    update();
+    startTimer();
+};
+</script>
+
+</body>
+</html>
