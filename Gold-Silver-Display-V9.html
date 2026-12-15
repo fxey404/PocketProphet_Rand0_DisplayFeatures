@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Rand/0 贵金属行情</title>
+<style>
+body {
+  font-family: "Microsoft YaHei", Arial, sans-serif;
+  max-width: 520px;
+  margin: 25px auto;
+}
+input, button, select {
+  font-size: 16px;
+  padding: 6px;
+  margin: 5px;
+}
+#preview {
+  width: 200px;
+  height: 200px;
+  border: 1px solid #999;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  text-align: center;
+  background-size: cover;
+  background-position: center;
+}
+</style>
+</head>
+
+<body>
+
+<h2>Rand/0 贵金属行情</h2>
+
+Rand/0 IP:
+<input id="ip" placeholder="192.168.1.xxx"><br>
+
+<h3>Gold (Au99.99)</h3>
+Custom title (optional):
+<input id="customName1" value="黄金 Au99.99"><br>
+
+<h3>Silver (Ag T+D)</h3>
+Custom title (optional):
+<input id="customName2" value="白银 T+D"><br>
+
+Background Image (optional, auto 200x200):
+<input type="file" id="bgImageInput" accept="image/*"><br>
+
+Refresh:
+<select id="refresh">
+<option value="60000" selected>1 minute</option>
+<option value="180000">3 minutes</option>
+<option value="30000">30 seconds</option>
+<option value="10000">10 seconds</option>
+</select><br>
+
+<button onclick="connectRand()">Connect Rand/0</button>
+
+<p id="status">Not connected</p>
+<p id="activeMetal" style="color: blue; font-weight: bold;">Active: 黄金 (Press device buttons to switch)</p>
+
+<div id="preview">
+<b id="name">黄金</b>
+<b id="price">-- 元/克</b>
+<b id="change">--</b>
+<b id="update">Update: --:--</b>
+</div>
+
+<script>
+let socket;
+let timer;
+let timeout;
+let currentMetalIndex = 1;
+let bgImg = new Image();
+let lastRequestTime = 0;
+
+// 核心修改：白银改用主力合约 AGTD，并标记单位换算系数（黄金为1，白银T+D为1000）
+let metals = [
+    { secid: "118.AU9999", name: "黄金 Au99.99", unit: 1 },
+    { secid: "118.AGTD", name: "白银 T+D", unit: 1000 } 
+];
+
+document.getElementById("bgImageInput").addEventListener("change", function(e) {
+    let file = e.target.files[0];
+    if (file) {
+        let reader = new FileReader();
+        reader.onload = function(event) {
+            bgImg.src = event.target.result;
+            bgImg.onload = function() {
+                document.getElementById("preview").style.backgroundImage = "url(" + bgImg.src + ")";
+                update();
+            }
+        };
+        reader.readAsDataURL(file);
+    }
+});
+
+function startTimer() {
+    clearTimeout(timeout);
+    clearInterval(timer);
+    
+    let interval = Number(document.getElementById("refresh").value);
+    let now = new Date();
+    let seconds = now.getSeconds();
+    let ms = now.getMilliseconds();
+    
+    let msUntilNext;
+    if (interval === 60000) {
+        msUntilNext = 60000 - (seconds * 1000 + ms);
+    } else if (interval === 180000) {
+        let totalMs = now.getMinutes() * 60000 + seconds * 1000 + ms;
+        let nextBoundary = Math.ceil((totalMs + 1) / 180000) * 180000;
+        msUntilNext = nextBoundary - totalMs;
+    } else if (interval === 30000) {
+        let nextBoundary = seconds < 30 ? 30 : 60;
+        msUntilNext = (nextBoundary - seconds) * 1000 - ms;
+    } else if (interval === 10000) {
+        let nextBoundary = Math.ceil((seconds + 0.1) / 10) * 10;
+        if (nextBoundary > 60) nextBoundary = 60;
+        msUntilNext = (nextBoundary - seconds) * 1000 - ms;
+    } else {
+        msUntilNext = interval;
+    }
+
+    timeout = setTimeout(function() {
+        update();
+        timer = setInterval(update, interval);
+    }, msUntilNext);
+}
+
+document.getElementById("refresh").addEventListener("change", startTimer);
+
+async function fetchWithRetry(url, maxRetries = 3) {
+    for (let i = 0; i < maxRetries; i++) {
+        try {
+            let now = Date.now();
+            let timeSinceLast = now - lastRequestTime;
+            let delay = 0;
+            
+            if (i === 0) {
+                delay = Math.max(0, 1000 - timeSinceLast);
+            } else {
+                delay = Math.pow(2, i - 1) * 1000; 
+            }
+            
+            if (delay > 0) {
+                await new Promise(resolve => setTimeout(resolve, delay));
+            }
+            
+            lastRequestTime = Date.now();
+            
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), 10000);
+            
+            let response = await fetch(url, { 
+                signal: controller.signal,
+                headers: { 
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36' 
+                }
+            });
+            clearTimeout(timeoutId);
+            
+            if (!response.ok) {
+                throw new Error(`HTTP error! status: ${response.status}`);
+            }
+            
+            let j = await response.json();
+            if (!j || !j.data) {
+                throw new Error("Empty response from API");
+            }
+            
+            return j;
+        } catch (error) {
+            console.warn(`Request failed (attempt ${i + 1}/${maxRetries}):`, error.message);
+            if (i === maxRetries - 1) {
+                throw error;
+            }
+        }
+    }
+}
+
+async function getQuote(){
+    let metal = metals[currentMetalIndex - 1];
+    let customName = currentMetalIndex === 1 ? 
+        document.getElementById("customName1").value.trim() : 
+        document.getElementById("customName2").value.trim();
+
+    let url = "https://push2.eastmoney.com/api/qt/stock/get?secid=" + metal.secid + "&fields=f43,f58,f169,f170";
+
+    let j = await fetchWithRetry(url);
+    let d = j.data;
+    
+    // 核心修改：根据 unit 自动换算价格（黄金除以100，白银T+D除以100再除以1000）
+    let realPrice = d.f43 / 100 / metal.unit;
+    let price = realPrice.toFixed(2);
+    let pct = (d.f170 / 100).toFixed(2);
+
+    return {
+        name: customName || metal.name,
+        price: price,
+        pct: pct
+    };
+}
+
+async function update(){
+    let q;
+    let isError = false;
+    let metal = metals[currentMetalIndex - 1];
+    let customName = currentMetalIndex === 1 ? 
+        document.getElementById("customName1").value.trim() : 
+        document.getElementById("customName2").value.trim();
+    let displayName = customName || metal.name;
+    
+    try {
+        q = await getQuote();
+        document.getElementById("name").innerText = displayName;
+        document.getElementById("price").innerText = q.price + " 元/克";
+        document.getElementById("change").innerText = (q.pct >= 0 ? "▲" : "▼") + Math.abs(q.pct) + "%";
+        document.getElementById("status").innerText = "Data updated successfully.";
+        document.getElementById("activeMetal").innerText = "Active: " + displayName + " (Press device buttons to switch)";
+    } catch(e) {
+        isError = true;
+        q = {
+            name: displayName,
+            price: "--",
+            pct: 0
+        };
+        document.getElementById("name").innerText = displayName;
+        document.getElementById("price").innerText = "无最新数据";
+        document.getElementById("change").innerText = "--";
+        document.getElementById("status").innerText = "Update failed after retries, showing empty state.";
+    }
+    
+    let t = new Date().toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"});
+    document.getElementById("update").innerText = "Update: " + t;
+
+    let c = drawImage(q, isError);
+
+    if(socket && socket.readyState === 1){
+        socket.send(toGray4(c));
+    }
+}
+
+function drawImage(data, isError){
+    let canvas = document.createElement("canvas");
+    canvas.width = 200;
+    canvas.height = 200;
+    let c = canvas.getContext("2d");
+
+    c.fillStyle = "white";
+    c.fillRect(0, 0, 200, 200);
+
+    if(bgImg && bgImg.complete && bgImg.naturalWidth !== 0){
+        c.drawImage(bgImg, 0, 0, 200, 200);
+    }
+
+    function drawStrokeText(text, x, y, font, lineWidth) {
+        c.font = font;
+        c.textAlign = "center";
+        c.lineWidth = lineWidth;
+        c.strokeStyle = "white";
+        c.fillStyle = "black";
+        c.strokeText(text, x, y);
+        c.fillText(text, x, y);
+    }
+
+    let displayPrice = isError ? "-- 元/克" : data.price + " 元/克";
+    let displayPct = isError ? "--" : ((data.pct >= 0 ? "▲" : "▼") + Math.abs(data.pct) + "%");
+
+    drawStrokeText(data.name, 100, 50, "bold 22px Microsoft YaHei", 2);
+    drawStrokeText(displayPrice, 100, 100, "bold 24px Microsoft YaHei", 2);
+    
+    if (!isError) {
+        c.save();
+        c.font = "bold 22px Arial";
+        let textWidth = c.measureText(displayPct).width;
+        let boxWidth = textWidth + 24;
+        let boxHeight = 32;
+        let boxX = 100 - boxWidth / 2;
+        let boxY = 118;
+        let radius = 8;
+
+        c.fillStyle = "white";
+        c.strokeStyle = "black";
+        c.lineWidth = 2;
+
+        c.beginPath();
+        if (typeof c.roundRect === 'function') {
+            c.roundRect(boxX, boxY, boxWidth, boxHeight, radius);
+        } else {
+            c.moveTo(boxX + radius, boxY);
+            c.arcTo(boxX + boxWidth, boxY, boxX + boxWidth, boxY + boxHeight, radius);
+            c.arcTo(boxX + boxWidth, boxY + boxHeight, boxX, boxY + boxHeight, radius);
+            c.arcTo(boxX, boxY + boxHeight, boxX, boxY, radius);
+            c.arcTo(boxX, boxY, boxX + boxWidth, boxY, radius);
+            c.closePath();
+        }
+        c.fill();
+        c.stroke();
+        c.restore();
+
+        c.font = "bold 22px Arial";
+        c.textAlign = "center";
+        c.fillStyle = "black";
+        c.fillText(displayPct, 100, 140);
+    } else {
+        drawStrokeText(displayPct, 100, 140, "bold 22px Arial", 2);
+    }
+    
+    let t = new Date().toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"});
+    drawStrokeText("Update: " + t, 100, 175, "bold 16px Arial", 2);
+
+    return canvas;
+}
+
+function toGray4(canvas){
+    let data = canvas.getContext("2d").getImageData(0, 0, 200, 200).data;
+    let frame = new Uint8Array(10000);
+
+    for(let p = 0; p < 40000; p++){
+        let i = p * 4;
+        let gray = (data[i] + data[i+1] + data[i+2]) / 3;
+
+        let val = 0;
+        if (gray < 64) val = 3;
+        else if (gray < 128) val = 2;
+        else if (gray < 192) val = 1;
+        else val = 0;
+
+        let byteIndex = Math.floor(p / 4);
+        let pixelInByte = p % 4;
+        let shift = (3 - pixelInByte) * 2;
+
+        frame[byteIndex] |= (val << shift);
+    }
+    return frame;
+}
+
+function connectRand(){
+    let ip = document.getElementById("ip").value.trim();
+    if (!ip) {
+        alert("Please enter Rand/0 IP");
+        return;
+    }
+
+    startTimer();
+
+    socket = new WebSocket("ws://" + ip + "/display/gray4");
+
+    socket.onopen = () => {
+        document.getElementById("status").innerText = "Rand/0 connected.";
+        update();
+    };
+
+    socket.onmessage = (event) => {
+        try {
+            let msg = JSON.parse(event.data);
+            if (msg.type === "key" && msg.action === "short") {
+                if (msg.key === "up") {
+                    currentMetalIndex = 1;
+                    update();
+                } else if (msg.key === "down") {
+                    currentMetalIndex = 2;
+                    update();
+                }
+            }
+        } catch (e) {
+            // Ignore invalid JSON messages
+        }
+    };
+
+    socket.onerror = () => {
+        document.getElementById("status").innerText = "Rand/0 connection failed";
+    };
+    
+    socket.onclose = () => {
+        document.getElementById("status").innerText = "Rand/0 disconnected (Exited Display Mode)";
+    };
+}
+
+window.onload = function() {
+    update();
+    startTimer();
+};
+</script>
+
+</body>
+</html>
